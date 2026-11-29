@@ -1,0 +1,56 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: pytest -v
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SERVER_HOST: ${{ secrets.SERVER_HOST }}
+      APP_DIR: /var/www/flaskapi
+      VASSAL: /etc/uwsgi/vassals/flaskapi.ini
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+
+      - name: Sync code
+        run: |
+          rsync -az --delete \
+            --exclude '.git' --exclude '.github' --exclude 'tests' \
+            --exclude 'venv' --exclude '__pycache__' --exclude '*.sock' \
+            ./ devops@$SERVER_HOST:$APP_DIR/
+
+      - name: Install dependencies and reload app
+        run: |
+          ssh devops@$SERVER_HOST "
+            $APP_DIR/venv/bin/pip install -r $APP_DIR/requirements.txt &&
+            touch $VASSAL"
+
+      - name: Smoke test
+        run: curl --fail --retry 5 --retry-delay 3 --retry-connrefused http://$SERVER_HOST/health
